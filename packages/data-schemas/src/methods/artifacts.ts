@@ -1,6 +1,8 @@
 import { Types } from 'mongoose';
+import type { QueryFilter } from 'mongoose';
 import { FileContext, CHANNEL_ARTIFACT_FILES_HARD_MAX } from 'librechat-data-provider';
 import type {
+  IMongoFile,
   ResponseArtifactFile,
   ResponseArtifactQuery,
   RunArtifactRunScope,
@@ -53,89 +55,87 @@ export async function readResponseArtifactCatalog(
   if (query.kind === 'authorize') return (await Message.exists(message)) ? [] : null;
   const users: Array<string | Types.ObjectId> = [scope.userId];
   if (Types.ObjectId.isValid(scope.userId)) users.push(new Types.ObjectId(scope.userId));
-  const rows = await Message.aggregate<{ files: ResponseArtifactFile[] }>([
-    { $match: message },
-    { $limit: 1 },
-    { $project: { attachments: { $cond: [{ $isArray: '$attachments' }, '$attachments', []] } } },
-    {
-      $lookup: {
-        // Collection metadata only; the lookup below explicitly scopes both owner and tenant.
-        // eslint-disable-next-line no-restricted-syntax
-        from: mongoose.model('File').collection.name,
-        let: {
-          attachmentVersions: {
-            $map: {
-              input: '$attachments',
-              as: 'attachment',
-              in: [
-                '$$attachment.file_id',
-                '$$attachment.metadata.codeOutput.messageId',
-                '$$attachment.metadata.codeOutput.sha256',
-              ],
-            },
-          },
-        },
-        pipeline: [
+  /**
+   * Two plain queries rather than one `$lookup` with `let` + `pipeline`: Amazon DocumentDB and
+   * Azure Cosmos DB for MongoDB reject correlated lookups ("$lookup on multiple join
+   * conditions"), which made every channel reply report its attachments as unavailable.
+   */
+  const reply = await Message.findOne(message, { _id: 0, attachments: 1 }).lean<{
+    attachments?: unknown;
+  }>();
+  if (!reply) return null;
+  const attachments = Array.isArray(reply.attachments) ? reply.attachments : [];
+  /** A code output counts only when the reply still references this exact file version. */
+  const codeOutputVersions = attachments.flatMap((attachment) => {
+    const fileId = (attachment as { file_id?: unknown } | null)?.file_id;
+    const codeOutput = (
+      attachment as { metadata?: { codeOutput?: { messageId?: unknown; sha256?: unknown } } } | null
+    )?.metadata?.codeOutput;
+    return typeof fileId === 'string' &&
+      typeof codeOutput?.messageId === 'string' &&
+      typeof codeOutput.sha256 === 'string'
+      ? [
           {
-            $match: {
-              user: { $in: users },
-              tenantId: partition,
-              conversationId: scope.conversationId,
-              ...(query.kind === 'file' ? { file_id: query.fileId } : {}),
-              $and: [
-                expiry,
-                { $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }] },
-                {
-                  $or: [
-                    { context: FileContext.run_artifact, 'metadata.runFile.runId': scope.runId },
-                    {
-                      context: {
-                        $in: [FileContext.execute_code, FileContext.execute_code_snapshot],
-                      },
-                      'metadata.codeOutput.messageId': scope.runId,
-                      'metadata.codeOutput.sha256': /^[a-f0-9]{64}$/,
-                      $expr: {
-                        $in: [
-                          [
-                            '$file_id',
-                            '$metadata.codeOutput.messageId',
-                            '$metadata.codeOutput.sha256',
-                          ],
-                          '$$attachmentVersions',
-                        ],
-                      },
-                    },
-                  ],
-                },
-              ],
-            },
+            file_id: fileId,
+            'metadata.codeOutput.messageId': codeOutput.messageId,
+            'metadata.codeOutput.sha256': codeOutput.sha256,
           },
-          { $sort: { createdAt: 1, file_id: 1 } },
-          { $limit: query.kind === 'file' ? 1 : query.limit },
-          {
-            $project: {
-              _id: 0,
-              file_id: 1,
-              user: { $toString: '$user' },
-              tenantId: 1,
-              conversationId: 1,
-              filename: 1,
-              filepath: 1,
-              storageKey: 1,
-              storageRegion: 1,
-              bytes: 1,
-              type: 1,
-              source: 1,
-              expiredAt: 1,
-              expiresAt: 1,
-              sha256: '$metadata.codeOutput.sha256',
-            },
-          },
+        ]
+      : [];
+  });
+  const sources: QueryFilter<IMongoFile>[] = [
+    { context: FileContext.run_artifact, 'metadata.runFile.runId': scope.runId },
+  ];
+  if (codeOutputVersions.length > 0) {
+    sources.push({
+      context: { $in: [FileContext.execute_code, FileContext.execute_code_snapshot] },
+      'metadata.codeOutput.messageId': scope.runId,
+      'metadata.codeOutput.sha256': /^[a-f0-9]{64}$/,
+      $or: codeOutputVersions,
+    });
+  }
+  const files = await mongoose
+    .model<IMongoFile>('File')
+    .find(
+      {
+        user: { $in: users },
+        tenantId: partition,
+        conversationId: scope.conversationId,
+        ...(query.kind === 'file' ? { file_id: query.fileId } : {}),
+        $and: [
+          expiry,
+          { $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }] },
+          { $or: sources },
         ],
-        as: 'files',
       },
-    },
-    { $project: { _id: 0, files: 1 } },
-  ]);
-  return rows[0]?.files ?? null;
+      {
+        _id: 0,
+        file_id: 1,
+        user: 1,
+        tenantId: 1,
+        conversationId: 1,
+        filename: 1,
+        filepath: 1,
+        storageKey: 1,
+        storageRegion: 1,
+        bytes: 1,
+        type: 1,
+        source: 1,
+        expiredAt: 1,
+        expiresAt: 1,
+        'metadata.codeOutput.sha256': 1,
+      },
+    )
+    .sort({ createdAt: 1, file_id: 1 })
+    .limit(query.kind === 'file' ? 1 : query.limit)
+    .lean();
+  return files.map(({ metadata, user, ...file }) => {
+    const sha256 = (metadata as { codeOutput?: { sha256?: unknown } } | undefined)?.codeOutput
+      ?.sha256;
+    return {
+      ...file,
+      user: String(user),
+      ...(typeof sha256 === 'string' ? { sha256 } : {}),
+    } as ResponseArtifactFile;
+  });
 }
